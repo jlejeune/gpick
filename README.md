@@ -48,7 +48,7 @@ Run it from inside the repository you want to work in:
 gpick
 ```
 
-By default it detects the base branch (`origin/HEAD`, falling back to `master` then `main`). Override it explicitly:
+By default it detects the base branch (`origin/HEAD`, falling back to `master` then `main`). If `origin/HEAD` points to `origin/master` and a local `master` exists, gpick uses the local `master`, because picks land on it before you push. Override it explicitly:
 
 ```sh
 gpick --base develop

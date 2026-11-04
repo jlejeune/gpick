@@ -137,6 +137,15 @@ pub fn detect_base(cwd: &Path, override_ref: Option<&str>) -> Result<String, Git
 
     if let Ok(sym) = run_git(cwd, &["symbolic-ref", "refs/remotes/origin/HEAD"]) {
         if let Some(short) = sym.strip_prefix("refs/remotes/") {
+            // Picks land on the local branch, and `origin/<x>` only moves on
+            // a push. With `origin/<x>` as base, a picked commit still looks
+            // unpicked, so prefer the local branch when it exists.
+            if let Some(local) = short.strip_prefix("origin/") {
+                let local_ref = format!("refs/heads/{local}");
+                if run_git(cwd, &["rev-parse", "--verify", "--quiet", &local_ref]).is_ok() {
+                    return Ok(local.to_string());
+                }
+            }
             return Ok(short.to_string());
         }
     }
@@ -602,6 +611,62 @@ mod tests {
         Command::new("git").args(["branch", "main"]).current_dir(dir.path()).status().unwrap();
         let base = detect_base(dir.path(), None).unwrap();
         assert_eq!(base, "master");
+    }
+
+    /// A repo on `master` with a pushed `origin` whose `origin/HEAD` points
+    /// at `origin/master` — the layout `git clone` gives you.
+    fn repo_with_origin_head() -> (TempDir, TempDir) {
+        let dir = init_repo();
+        commit_file(&dir, "a.txt", "a");
+        Command::new("git").args(["branch", "-m", "master"]).current_dir(dir.path()).status().unwrap();
+        let origin = TempDir::new().unwrap();
+        Command::new("git").args(["init", "-q", "--bare"]).current_dir(origin.path()).status().unwrap();
+        let url = origin.path().to_str().unwrap();
+        Command::new("git").args(["remote", "add", "origin", url]).current_dir(dir.path()).status().unwrap();
+        Command::new("git").args(["push", "-q", "origin", "master"]).current_dir(dir.path()).status().unwrap();
+        Command::new("git")
+            .args(["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/master"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap();
+        (dir, origin)
+    }
+
+    #[test]
+    fn detect_base_prefers_the_local_branch_behind_origin_head() {
+        // Picks land on the local branch, so the base must be that branch.
+        // `origin/master` does not move until a push, so comparing against it
+        // makes a picked commit look like it was never picked.
+        let (dir, _origin) = repo_with_origin_head();
+        let base = detect_base(dir.path(), None).unwrap();
+        assert_eq!(base, "master");
+    }
+
+    #[test]
+    fn detect_base_keeps_the_remote_ref_when_there_is_no_local_branch() {
+        let (dir, _origin) = repo_with_origin_head();
+        Command::new("git").args(["checkout", "-q", "-b", "other"]).current_dir(dir.path()).status().unwrap();
+        Command::new("git").args(["branch", "-D", "master"]).current_dir(dir.path()).status().unwrap();
+        let base = detect_base(dir.path(), None).unwrap();
+        assert_eq!(base, "origin/master");
+    }
+
+    #[test]
+    fn branch_is_fully_picked_after_a_pick_when_origin_head_is_set() {
+        let (dir, _origin) = repo_with_origin_head();
+        Command::new("git").args(["checkout", "-q", "-b", "feature"]).current_dir(dir.path()).status().unwrap();
+        commit_file(&dir, "b.txt", "b");
+        let sha = run_git(dir.path(), &["rev-parse", "HEAD"]).unwrap();
+        Command::new("git").args(["checkout", "-q", "master"]).current_dir(dir.path()).status().unwrap();
+
+        let base = detect_base(dir.path(), None).unwrap();
+        assert!(!is_fully_picked(dir.path(), &base, "feature").unwrap());
+
+        // the pick lands on local master and is not pushed to origin
+        assert!(matches!(cherry_pick(dir.path(), &sha).unwrap(), CherryPickOutcome::Success));
+        amend_reauthor(dir.path(), "Tue, 3 Nov 2026 19:11:24 +0000").unwrap();
+
+        assert!(is_fully_picked(dir.path(), &base, "feature").unwrap());
     }
 
     #[test]
