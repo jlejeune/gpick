@@ -116,6 +116,33 @@ pub fn remove_worktree(cwd: &Path, path: &str) -> Result<(), GitError> {
     run_git(cwd, &["worktree", "remove", path]).map(|_| ())
 }
 
+/// Returns the lock reason of the worktree at `path`, or `None` if the
+/// worktree is not locked. The reason is empty if the lock has no reason.
+pub fn worktree_lock(cwd: &Path, path: &str) -> Option<String> {
+    // With `-z`, git prints a reason that contains a newline without quotes.
+    let out = run_git(cwd, &["worktree", "list", "--porcelain", "-z"]).ok()?;
+    out.split('\0')
+        .skip_while(|line| line.strip_prefix("worktree ") != Some(path))
+        .take_while(|line| !line.is_empty())
+        .find_map(|line| match line.strip_prefix("locked")? {
+            "" => Some(String::new()),
+            rest => rest.strip_prefix(' ').map(str::to_string),
+        })
+}
+
+/// Unlocks a worktree, then removes it. This function does not use
+/// `remove -f -f`, because that also deletes uncommitted changes. If git
+/// refuses to remove the worktree, this function restores the lock.
+pub fn remove_locked_worktree(cwd: &Path, path: &str, reason: &str) -> Result<(), GitError> {
+    run_git(cwd, &["worktree", "unlock", path])?;
+    remove_worktree(cwd, path).map_err(|e| {
+        match run_git(cwd, &["worktree", "lock", "--reason", reason, path]) {
+            Ok(_) => e,
+            Err(lock_err) => GitError::CommandFailed(format!("{e}\nThe worktree is now unlocked: {lock_err}")),
+        }
+    })
+}
+
 /// Pushes `base` (a local branch, ref, or commit-ish) onto `master` on the
 /// `origin` remote. This affects the shared remote.
 pub fn push_to_master(cwd: &Path, base: &str) -> Result<(), GitError> {
@@ -585,6 +612,24 @@ mod tests {
         let err = remove_worktree(dir.path(), worktree_dir.path().to_str().unwrap()).unwrap_err();
         assert!(matches!(err, GitError::CommandFailed(_)));
         assert!(worktree_dir.path().exists());
+    }
+
+    #[test]
+    fn worktree_lock_reports_no_lock_a_lock_without_reason_and_a_multiline_reason() {
+        let dir = init_repo();
+        commit_file(&dir, "a.txt", "a");
+        let parent = TempDir::new().unwrap();
+        let worktree = parent.path().join("wt");
+        let path = worktree.to_str().unwrap();
+        run_git(dir.path(), &["worktree", "add", "-q", "-b", "feature", path]).unwrap();
+        assert_eq!(worktree_lock(dir.path(), path), None);
+
+        run_git(dir.path(), &["worktree", "lock", path]).unwrap();
+        assert_eq!(worktree_lock(dir.path(), path).as_deref(), Some(""));
+
+        run_git(dir.path(), &["worktree", "unlock", path]).unwrap();
+        run_git(dir.path(), &["worktree", "lock", "--reason", "line 1\nline 2", path]).unwrap();
+        assert_eq!(worktree_lock(dir.path(), path).as_deref(), Some("line 1\nline 2"));
     }
 
     #[test]

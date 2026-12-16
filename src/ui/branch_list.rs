@@ -182,9 +182,15 @@ pub fn confirm_prompt(pending: &PendingDelete) -> String {
         PendingDelete::Remote(name) => {
             format!("Delete REMOTE branch '{name}' (affects origin)? y/n")
         }
-        PendingDelete::RemoveWorktree { branch, path } => format!(
+        PendingDelete::RemoveWorktree { branch, path, lock: None } => format!(
             "'{branch}' is checked out at '{path}'. Remove that worktree and retry delete? y/n"
         ),
+        PendingDelete::RemoveWorktree { branch, path, lock: Some(reason) } => {
+            // A lock reason can have several lines. The prompt shows them as one.
+            let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+            let reason = if reason.is_empty() { "no reason given" } else { &reason };
+            format!("'{branch}' is checked out at '{path}', LOCKED ({reason}). Unlock and remove that worktree? y/n")
+        }
         PendingDelete::Bulk(names) => {
             format!("Delete {} branches ({})? y/n", names.len(), names.join(", "))
         }
@@ -254,7 +260,8 @@ pub fn handle_key_delete_confirm(state: &mut AppState, key: KeyCode) -> bool {
                 Err(e) => {
                     let msg = e.to_string();
                     if let Some(path) = parse_worktree_path(&msg) {
-                        state.pending_delete = Some(PendingDelete::RemoveWorktree { branch: name, path });
+                        let lock = git::worktree_lock(&state.cwd, &path);
+                        state.pending_delete = Some(PendingDelete::RemoveWorktree { branch: name, path, lock });
                     } else {
                         state.last_error = Some(msg);
                         state.pending_delete = None;
@@ -268,8 +275,12 @@ pub fn handle_key_delete_confirm(state: &mut AppState, key: KeyCode) -> bool {
                 }
                 state.pending_delete = None;
             }
-            PendingDelete::RemoveWorktree { branch, path } => {
-                match git::remove_worktree(&state.cwd, &path) {
+            PendingDelete::RemoveWorktree { branch, path, lock } => {
+                let removed = match &lock {
+                    Some(reason) => git::remove_locked_worktree(&state.cwd, &path, reason),
+                    None => git::remove_worktree(&state.cwd, &path),
+                };
+                match removed {
                     Ok(()) => match git::delete_branch(&state.cwd, &branch) {
                         Ok(()) => {
                             remove_deleted_branch(state, &branch);
@@ -977,9 +988,10 @@ mod tests {
         handle_key_delete_confirm(&mut state, KeyCode::Char('y'));
 
         match state.pending_delete {
-            Some(PendingDelete::RemoveWorktree { branch, path }) => {
+            Some(PendingDelete::RemoveWorktree { branch, path, lock }) => {
                 assert_eq!(branch, "feature");
                 assert_eq!(path, worktree_dir.path().to_str().unwrap());
+                assert_eq!(lock, None);
             }
             other => panic!("expected RemoveWorktree, got {other:?}"),
         }
@@ -1010,6 +1022,7 @@ mod tests {
         state.pending_delete = Some(PendingDelete::RemoveWorktree {
             branch: "feature".to_string(),
             path: worktree_path.to_str().unwrap().to_string(),
+            lock: None,
         });
 
         handle_key_delete_confirm(&mut state, KeyCode::Char('y'));
@@ -1019,6 +1032,75 @@ mod tests {
         let branch_left = git::run_git(&cwd, &["branch", "--list", "feature"]).unwrap();
         assert!(branch_left.is_empty());
         assert!(!state.branches.iter().any(|b| b.name == "feature"));
+    }
+
+    const LOCK_REASON: &str = "claude session feature (pid 1 start 2)";
+
+    /// Creates a branch `feature` that is checked out in a locked worktree.
+    /// The returned state waits for the confirmation of the local delete.
+    fn state_with_locked_worktree(cwd: &std::path::Path, worktree: &std::path::Path) -> AppState {
+        let path = worktree.to_str().unwrap();
+        git::run_git(cwd, &["worktree", "add", "-q", "-b", "feature", path]).unwrap();
+        git::run_git(cwd, &["worktree", "lock", "--reason", LOCK_REASON, path]).unwrap();
+
+        let mut state = AppState::new(
+            cwd.to_path_buf(),
+            "main".into(),
+            vec![Branch { name: "feature".into(), last_commit_epoch: 0, last_commit_relative: String::new(), is_local: true }],
+        );
+        state.pending_delete = Some(PendingDelete::Local("feature".to_string()));
+        state
+    }
+
+    #[test]
+    fn locked_worktree_prompt_shows_the_lock_reason_before_anything_is_removed() {
+        let (_dir, cwd) = init_repo();
+        let parent = tempfile::TempDir::new().unwrap();
+        let worktree = parent.path().join("wt");
+        let mut state = state_with_locked_worktree(&cwd, &worktree);
+
+        handle_key_delete_confirm(&mut state, KeyCode::Char('y'));
+
+        let prompt = confirm_prompt(state.pending_delete.as_ref().unwrap());
+        assert!(prompt.contains("LOCKED"), "{prompt}");
+        assert!(prompt.contains(LOCK_REASON), "{prompt}");
+        assert!(worktree.exists());
+        assert_eq!(git::worktree_lock(&cwd, worktree.to_str().unwrap()).as_deref(), Some(LOCK_REASON));
+    }
+
+    #[test]
+    fn confirming_locked_worktree_removal_deletes_the_worktree_and_the_branch() {
+        let (_dir, cwd) = init_repo();
+        let parent = tempfile::TempDir::new().unwrap();
+        let worktree = parent.path().join("wt");
+        let mut state = state_with_locked_worktree(&cwd, &worktree);
+
+        handle_key_delete_confirm(&mut state, KeyCode::Char('y'));
+        handle_key_delete_confirm(&mut state, KeyCode::Char('y'));
+
+        assert_eq!(state.pending_delete, None);
+        assert_eq!(state.last_error, None);
+        assert!(!worktree.exists());
+        assert!(git::run_git(&cwd, &["branch", "--list", "feature"]).unwrap().is_empty());
+        assert!(state.branches.is_empty());
+    }
+
+    #[test]
+    fn a_dirty_locked_worktree_is_kept_and_stays_locked() {
+        let (_dir, cwd) = init_repo();
+        let parent = tempfile::TempDir::new().unwrap();
+        let worktree = parent.path().join("wt");
+        let mut state = state_with_locked_worktree(&cwd, &worktree);
+        std::fs::write(worktree.join("untracked.txt"), "dirty").unwrap();
+
+        handle_key_delete_confirm(&mut state, KeyCode::Char('y'));
+        handle_key_delete_confirm(&mut state, KeyCode::Char('y'));
+
+        assert_eq!(state.pending_delete, None);
+        assert!(state.last_error.is_some());
+        assert!(worktree.join("untracked.txt").exists());
+        assert_eq!(git::worktree_lock(&cwd, worktree.to_str().unwrap()).as_deref(), Some(LOCK_REASON));
+        assert!(!git::run_git(&cwd, &["branch", "--list", "feature"]).unwrap().is_empty());
     }
 
     #[test]
