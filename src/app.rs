@@ -50,7 +50,9 @@ pub enum PendingDelete {
     /// The local delete above failed because the branch is checked out in
     /// another worktree; confirm removing that worktree (only if it has no
     /// uncommitted changes — gpick never force-removes) and retrying.
-    RemoveWorktree { branch: String, path: String },
+    /// `lock` is the lock reason if the worktree is locked. In that case,
+    /// the confirmation also covers the unlock.
+    RemoveWorktree { branch: String, path: String, lock: Option<String> },
     /// Confirm deleting several branches at once (multi-selected with
     /// Space), local and remote alike.
     Bulk(Vec<String>),
